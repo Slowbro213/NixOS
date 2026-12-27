@@ -49,9 +49,48 @@ in
 
   boot.kernelPackages = pkgs.linuxPackages_latest;
 
+  # Compressed swap in RAM, used before the SSD swap partition (which stays as
+  # overflow at its default negative priority). Saves SSD wear when RAM is full.
+  zramSwap = {
+    enable = true;
+    algorithm = "zstd";
+    memoryPercent = 50;
+    priority = 100;
+  };
+
+  # Tuning for zram: swapping to it is far cheaper than re-reading files from
+  # the SSD, so prefer it, skip swap readahead, and start reclaiming earlier.
+  boot.kernel.sysctl = {
+    "vm.swappiness" = 180;
+    "vm.page-cluster" = 0;
+    "vm.watermark_boost_factor" = 0;
+    "vm.watermark_scale_factor" = 125;
+  };
+
   networking.hostName = "nixos";
 
   networking.networkmanager.enable = true;
+
+  # Allow minikube's docker-driver bridge network to reach the local Vault
+  # dev server (127.0.0.1/host.docker.internal are Docker Desktop-only, so
+  # pods running with hostNetwork reach the host via this bridge subnet).
+  networking.firewall.extraCommands = ''
+    iptables -A nixos-fw -p tcp --dport 8200 -s 192.168.49.0/24 -j nixos-fw-accept
+  '';
+  networking.firewall.extraStopCommands = ''
+    iptables -D nixos-fw -p tcp --dport 8200 -s 192.168.49.0/24 -j nixos-fw-accept || true
+  '';
+  # SSH server: password login from any host that can reach this machine.
+  services.openssh = {
+    enable = true;
+    openFirewall = true;
+    settings = {
+      PasswordAuthentication = true;
+      KbdInteractiveAuthentication = true;
+      PermitRootLogin = "no";
+    };
+  };
+
   time.timeZone = "Europe/Tirane";
   i18n.defaultLocale = "en_US.UTF-8";
   i18n.extraLocaleSettings = {
@@ -97,6 +136,7 @@ in
 
   services.displayManager.autoLogin.enable = true;
   services.displayManager.autoLogin.user = "slowking";
+  programs.firefox.package = unstable.firefox;
   programs.firefox.enable = true;
   nixpkgs.config.allowUnfree = true;
 
@@ -121,6 +161,10 @@ in
 
     # Docker
     unstable.docker
+    unstable.nvidia-container-toolkit
+
+    # Podman
+    unstable.podman
 
     # Kubernetes
     (wrapHelm kubernetes-helm {
@@ -133,6 +177,13 @@ in
     })
     kubectl
     minikube
+    kubebuilder
+
+    # Vault
+    pkgs.vault-bin
+
+    # Terraqform
+    pkgs.terraform
 
     # Linter
     markdownlint
@@ -143,12 +194,15 @@ in
 
     killall
     vim
+    jq
     ripgrep
     wget
+    inetutils
     spotify
-    discord
+    unstable.discord
     obsidian
-    neovim
+    unstable.neovim
+    (pkgs.callPackage ./codex-bin.nix {})
     git
     gh
     fastfetch
@@ -172,17 +226,18 @@ in
     sdl3
 
     # Rust toolchain
-    rustc
-    rustup
-    cargo
-    rustfmt
-    clippy
+    unstable.rustc
+    unstable.rustup
+    unstable.cargo
+    unstable.rustfmt
+    unstable.clippy
+    unstable.protoc-gen-rust-grpc
 
     # Go
-    go
-    protoc-gen-go
-    protoc-gen-go-grpc
-    go-swag
+    unstable.go
+    unstable.protoc-gen-go
+    unstable.protoc-gen-go-grpc
+    unstable.go-swag
 
     # GRPC
     grpc-tools
@@ -196,6 +251,11 @@ in
 
     # Java
     jdk21 
+
+    # Haskell
+    # ghc
+    # cabal-install
+    # haskell-language-server
 
     # Clipboard Provider
     xclip
@@ -213,12 +273,12 @@ in
     # Terminal pretty
     ghostc
     cmatrix
-    btop
+    btop-cuda
 
     # handy helper to prefetch git repos
     pkgs.nix-prefetch-git
 
-    #CyberSec
+    # CyberSec
     ghidra
     gobuster
     nmap
@@ -226,23 +286,26 @@ in
     burpsuite
     sqlmap
     hashcat
+    tcpdump
+    ethtool
 
-    #ntfs support for USB
+    # ntfs support for USB
     ntfs3g
 
-    #DB and cache
+    # DB and cache
     postgresql
     pgadmin4
     redis
     valkey
+    redisinsight
 
-    #gamedev
+    # gamedev
     unityhub
 
-    #mobile-dev
-    unstable.android-studio
+    # mobile-dev
+    # unstable.android-studio
 
-    #MISC
+    # MISC
     zip
     unzip
     ant
@@ -252,6 +315,7 @@ in
     anydesk
     unixODBC
     gpu-screen-recorder-gtk
+    ffmpeg
   ];
 
   system.stateVersion = "25.05";
@@ -299,14 +363,68 @@ in
   programs.virt-manager.enable = true;
 
   # Prevent KVM kernel modules from loading
-  boot.blacklistedKernelModules = [ "kvm" "kvm-amd" ];
+  # boot.blacklistedKernelModules = [ "kvm" "kvm-amd" ];
+
+  hardware.nvidia-container-toolkit.enable = true;
+
+  # dockerd's own "--gpus" capability probe shells out to nvidia-container-cli
+  # directly (not through the nvidia-container-runtime shim below), so it
+  # needs to be reachable on the daemon's PATH.
+  virtualisation.docker.extraPackages = [ pkgs.libnvidia-container ];
+
+  # Stable channel's dockerd (27.5.1) never registers the builtin nvidia
+  # device-driver capability that "--gpus"/compose's capabilities:[gpu]
+  # need, even with nvidia-container-cli reachable. Run the same engine
+  # version already used for the CLI in environment.systemPackages.
+  virtualisation.docker.package = unstable.docker;
+
+  # Force CDI mode: the nixpkgs-pinned nvidia-container-toolkit and
+  # libnvidia-container versions disagree on a --cuda-compat-mode flag in
+  # legacy mode, which crashes container startup. CDI mode skips that call
+  # entirely and reuses the CDI spec hardware.nvidia-container-toolkit
+  # already generates on boot.
+  environment.etc."nvidia-container-runtime/config.toml".text = ''
+    disable-require = true
+    supported-driver-capabilities = "compat32,compute,display,graphics,ngx,utility,video"
+    [nvidia-container-cli]
+    environment = []
+    ldconfig = "@${pkgs.glibc}/bin/ldconfig"
+    load-kmods = true
+    no-cgroups = false
+    path = "${pkgs.libnvidia-container}/bin/nvidia-container-cli"
+    [nvidia-container-runtime]
+    mode = "cdi"
+    runtimes = ["docker-runc", "runc", "crun"]
+    [nvidia-container-runtime-hook]
+    path = "${pkgs.nvidia-container-toolkit.tools}/bin/nvidia-container-runtime-hook"
+    skip-mode-detection = false
+    [nvidia-ctk]
+    path = "${pkgs.nvidia-container-toolkit}/bin/nvidia-ctk"
+  '';
 
   virtualisation.docker = {
     enable = true;
+
+    daemon.settings = {
+      insecure-registries = [
+        "registry.gentoo.lan"
+      ];
+      default-runtime = "nvidia";
+      runtimes.nvidia = {
+        path = "${pkgs.nvidia-container-toolkit.tools}/bin/nvidia-container-runtime";
+        runtimeArgs = [];
+      };
+    };
+  };
+
+  virtualisation.podman = {
+    enable = true;
+    dockerCompat = false;
   };
 
   virtualisation.virtualbox.host.enable = true;
   users.extraGroups.vboxusers.members = [ "slowking" ];
+  virtualisation.virtualbox.host.enableExtensionPack = true;
 
   # temporary
   networking.hosts = {
@@ -315,10 +433,21 @@ in
       "grafana.gentoo.lan"
       "argocd.gentoo.lan"
       "whoami.gentoo.lan"
+      "registry.gentoo.lan"
     ];
     "127.0.0.1" = [
       "shfa.globaleaks.local"
     ];
   };
+
+  services.tailscale = {
+    enable = true;
+    # Enable tailscale at startup
+
+    # If you would like to use a preauthorized key
+    #authKeyFile = "/run/secrets/tailscale_key";
+
+  };
+
 }
 

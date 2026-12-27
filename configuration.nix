@@ -20,10 +20,10 @@ let
   markdownlint = pkgs.stdenv.mkDerivation {
     name = "markdownlint-1.0";
     unpackPhase = "true";
-    buildInputs = [ pkgs.markdownlint-cli2 ];
+    buildInputs = [ unstable.markdownlint-cli2 ];
     installPhase = ''
       mkdir -p $out/bin
-      ln -s ${pkgs.markdownlint-cli2}/bin/markdownlint-cli2 $out/bin/markdownlint
+      ln -s ${unstable.markdownlint-cli2}/bin/markdownlint-cli2 $out/bin/markdownlint
     '';
   };
 in
@@ -151,13 +151,13 @@ in
   environment.systemPackages = with pkgs; [
     # LSPs
     unstable.rust-analyzer
-    nil
-    stylua
-    gopls
-    typescript-language-server
-    pyright
-    bash-language-server
-    lua-language-server
+    unstable.nil
+    unstable.stylua
+    unstable.gopls
+    unstable.typescript-language-server
+    unstable.pyright
+    unstable.bash-language-server
+    unstable.lua-language-server
 
     # Docker
     unstable.docker
@@ -187,10 +187,12 @@ in
 
     # Linter
     markdownlint
-    markdownlint-cli2
+    unstable.markdownlint-cli2
 
     # Formatters
-    prettierd
+    unstable.prettierd
+    unstable.gotools # goimports
+    unstable.nixfmt
 
     killall
     vim
@@ -202,6 +204,7 @@ in
     unstable.discord
     obsidian
     unstable.neovim
+    unstable.tree-sitter # CLI, builds parsers for nvim-treesitter
     (pkgs.callPackage ./codex-bin.nix {})
     git
     gh
@@ -215,7 +218,7 @@ in
     gcc
     emscripten
     clang
-    clang-tools
+    unstable.clang-tools
     gnumake
     cmake
     bear

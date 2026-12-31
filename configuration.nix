@@ -31,6 +31,7 @@ in
   imports =
     [ # Include the results of the hardware scan.
       ./hardware-configuration.nix
+      /home/slowking/Github/workstation/nixos # the web services, a repo of its own
     ];
 
   boot.loader = {
